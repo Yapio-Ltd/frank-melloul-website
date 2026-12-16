@@ -145,8 +145,16 @@ function useExternalUrl(kind: "video" | "article", initial?: string | null, save
       const blob = await res.blob();
       if (signal.aborted) return;
       if (!blob.size || !blob.type.startsWith("image/")) throw new Error("Image invalide");
-      const translations = enabledLangCount > 1 && (ogTitle || ogDesc)
-        ? await translateOg(ogTitle, ogDesc, signal, suggested)
+      // A slug needs punctuation and accents even for a single-language publication.
+      // Don't send hostnames or replace a manually entered title for this step.
+      const restoreTitle = suggested && ogTitle.includes(" ") && (
+        (langs.fr && !fields.titleFr[0].trim()) ||
+        (langs.en && !fields.titleEn[0].trim()) ||
+        (langs.ar && !fields.titleAr[0].trim())
+      );
+      const translate = enabledLangCount > 1 && (ogDesc || (!suggested && ogTitle));
+      const translations = translate || restoreTitle
+        ? await translateOg(ogTitle, translate ? ogDesc : "", signal, suggested)
         : null;
       if (signal.aborted) return;
 

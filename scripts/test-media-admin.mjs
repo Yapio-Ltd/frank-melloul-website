@@ -44,9 +44,11 @@ function mockBackend() {
     const request = new Request(input, init);
     const { origin, pathname, searchParams } = new URL(request.url);
     if (pathname === "/api/translate-og") {
-      const { title, description } = await request.json();
+      const { title, description, suggested } = await request.json();
+      if (sessionStorage.getItem("translateOffline")) return new Response(null, { status: 502 });
+      const display = suggested ? title + " (corrigé)" : title;
       return Response.json({
-        titleFr: title, titleEn: "EN " + title, titleAr: "عربي " + title,
+        titleFr: display, titleEn: "EN " + display, titleAr: "عربي " + display,
         descriptionFr: description, descriptionEn: description && "EN " + description,
         descriptionAr: description && "عربي " + description,
       });
@@ -218,6 +220,28 @@ try {
   assert.equal(edited.image_path, initial.image_path);
   assert.deepEqual(await stored("uploads"), uploads);
   console.log("✓ Édition sans remplacement de l’image enregistrée");
+
+  await add("articles", true);
+  await paste(link, lePoint.url);
+  await requestPreview(200);
+  const french = await save("articles");
+  assert.ok(french.title.endsWith(" (corrigé)"));
+  assert.equal(french.title_en, null);
+  assert.equal(french.title_ar, null);
+  assert.equal(french.external_url, lePoint.url);
+  console.log("✓ Titre suggéré corrigé pour une publication en français uniquement");
+
+  if (!live) {
+    await page.evaluate(() => sessionStorage.setItem("translateOffline", "true"));
+    await add("videos", true);
+    await paste(link, lePoint.url);
+    await requestPreview(200);
+    const raw = await save("videos");
+    assert.equal(raw.title, "Frank Melloul le 7 octobre");
+    assert.ok(raw.thumbnail_path);
+    await page.evaluate(() => sessionStorage.removeItem("translateOffline"));
+    console.log("✓ Titre modifiable et photo conservés sans service de traduction");
+  }
 
   // Neither a generated preview nor a failed import should erase a manual correction.
   await add("videos", true);
