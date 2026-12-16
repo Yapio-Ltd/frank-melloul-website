@@ -221,7 +221,7 @@ export default function CommunicationPageClient() {
         )
         .map((row) => ({
           id: row.id,
-          thumbnail: getPublicUrl(row.thumbnail_path),
+          thumbnail: row.thumbnail_path ? getPublicUrl(row.thumbnail_path) : "/logo-gold.webp",
           title: pickLocalizedText(row as unknown as Record<string, unknown>, "title", locale),
           description: pickLocalizedText(row as unknown as Record<string, unknown>, "description", locale),
           videoUrl: getPublicUrl(row.video_path),

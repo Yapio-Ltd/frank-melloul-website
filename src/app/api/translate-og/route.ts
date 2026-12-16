@@ -3,6 +3,7 @@ import { NextRequest, NextResponse } from "next/server";
 interface TranslateRequest {
   title: string;
   description: string;
+  suggested?: boolean;
   /** Optional HTML body (articles). */
   content?: string;
 }
@@ -50,7 +51,7 @@ export async function POST(request: NextRequest) {
   const prompt = `You are a professional translator. I will give you a title and/or description${hasContent ? " and/or HTML content" : ""} extracted from a web page or CMS.
 
 Your tasks:
-1. Detect the language of the provided text.
+1. Detect the language of the provided text.${body.suggested === true && !hasContent ? " The title was derived from URL words. Restore natural capitalization, accents, apostrophes and punctuation before translating it. Keep all words, dates, names and negations. Do not infer any additional facts or description." : ""}
 2. Produce high-quality translations in French, English, and Arabic (Modern Standard Arabic).
 3. If the text is already in one of those languages, keep that version faithful and translate the others.
 4. Keep translations concise and natural. Do not add extra commentary.
