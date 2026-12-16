@@ -1,4 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
+import sharp from "sharp";
+import { isValidExternalUrl, normalizeExternalUrl } from "@/lib/externalUrl";
+import { MAX_UPLOAD_BYTES } from "@/lib/imageOptimizer";
+import { findCnewsPreview, readPagePreview, type LinkPreview } from "@/lib/linkPreview";
 
 type HeaderProfile = Record<string, string>;
 
@@ -29,6 +33,7 @@ async function fetchWithUaCascade(
   for (const headers of profiles) {
     const response = await fetch(url, {
       headers,
+      cache: "no-store",
       signal: AbortSignal.timeout(10000),
     });
 
@@ -37,6 +42,7 @@ async function fetchWithUaCascade(
     }
 
     lastStatus = response.status;
+    await response.body?.cancel();
   }
 
   return { lastStatus };
@@ -53,18 +59,55 @@ function isYouTubeUrl(parsed: URL): boolean {
   );
 }
 
-function imageResponse(
-  imageBuffer: ArrayBuffer,
-  contentType: string,
-  ogTitle: string,
-  ogDescription: string
-) {
-  return new NextResponse(imageBuffer, {
+async function readImage(response: Response) {
+  if (
+    !response.ok || !response.body ||
+    Number(response.headers.get("content-length")) > MAX_UPLOAD_BYTES
+  ) {
+    await response.body?.cancel();
+    return null;
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > MAX_UPLOAD_BYTES) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
+  }
+  if (!size) return null;
+
+  // Some publishers return an HTML error page with status 200, even for image URLs.
+  const bytes = Buffer.concat(chunks, size);
+  const image = sharp(bytes, { pages: 1, failOn: "error" });
+  const { format } = await image.metadata();
+  if (!format || !["jpeg", "png", "webp", "gif"].includes(format)) return null;
+  // Detect truncated files before showing success. Keep the original bytes for upload.
+  await image.resize(1, 1).raw().toBuffer();
+  return { bytes, contentType: "image/" + format };
+}
+
+async function imageResponse(preview: LinkPreview, headers?: HeaderProfile) {
+  if (!isValidExternalUrl(preview.image)) return null;
+  const image = await fetch(preview.image, {
+    headers,
+    cache: "no-store",
+    signal: AbortSignal.timeout(10000),
+  }).then(readImage).catch(() => null);
+  if (!image) return null;
+
+  return new NextResponse(image.bytes, {
     headers: {
-      "Content-Type": contentType,
+      "Content-Type": image.contentType,
       "Cache-Control": "no-store",
-      "X-OG-Title": encodeURIComponent(ogTitle),
-      "X-OG-Description": encodeURIComponent(ogDescription),
+      "X-OG-Title": encodeURIComponent(preview.title),
+      "X-OG-Description": encodeURIComponent(preview.description),
       "Access-Control-Expose-Headers": "X-OG-Title, X-OG-Description",
     },
   });
@@ -72,152 +115,66 @@ function imageResponse(
 
 async function fetchYouTubeViaOEmbed(pageUrl: string) {
   const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(pageUrl)}&format=json`;
-  const oembedRes = await fetch(oembedUrl, {
+  const res = await fetch(oembedUrl, {
     headers: { Accept: "application/json" },
+    cache: "no-store",
     signal: AbortSignal.timeout(10000),
   });
-
-  if (!oembedRes.ok) {
-    return null;
-  }
-
-  const data = (await oembedRes.json()) as {
-    title?: string;
-    thumbnail_url?: string;
-  };
-
-  const title = data.title?.trim() ?? "";
-  const thumbnailUrl = data.thumbnail_url?.trim() ?? "";
-  if (!thumbnailUrl) {
-    return null;
-  }
-
-  const imgRes = await fetch(thumbnailUrl, {
-    signal: AbortSignal.timeout(10000),
+  if (!res.ok) return null;
+  const data = (await res.json()) as { title?: string; thumbnail_url?: string };
+  if (!data.thumbnail_url) return null;
+  return imageResponse({
+    title: data.title?.trim() ?? "",
+    description: "",
+    image: data.thumbnail_url.trim(),
   });
-  if (!imgRes.ok) {
-    return null;
+}
+
+async function fetchPagePreview(url: string, origin: string) {
+  const page = await fetchWithUaCascade(url, buildHeaderProfiles(origin));
+  if ("lastStatus" in page) {
+    return NextResponse.json(
+      { error: `Impossible de charger la page (${page.lastStatus})` },
+      { status: 502 }
+    );
+  }
+  const preview = readPagePreview(await page.response.text());
+  if (!preview.image) {
+    return NextResponse.json(
+      { error: "Aucune image OG trouvée sur cette page" },
+      { status: 404 }
+    );
   }
 
-  const contentType = imgRes.headers.get("content-type") || "image/jpeg";
-  const imageBuffer = await imgRes.arrayBuffer();
-
-  return imageResponse(imageBuffer, contentType, title, "");
+  preview.image = new URL(preview.image, page.response.url || url).href;
+  const result = await imageResponse(preview, page.headers);
+  return result ?? NextResponse.json(
+    { error: "Impossible de télécharger l’image ou format non pris en charge." },
+    { status: 502 }
+  );
 }
 
 export async function GET(request: NextRequest) {
-  const url = request.nextUrl.searchParams.get("url");
-
-  if (!url) {
-    return NextResponse.json({ error: "url param required" }, { status: 400 });
-  }
-
-  let parsed: URL;
-  try {
-    parsed = new URL(url);
-  } catch {
+  const url = normalizeExternalUrl(request.nextUrl.searchParams.get("url") ?? "");
+  if (!isValidExternalUrl(url)) {
     return NextResponse.json({ error: "URL invalide" }, { status: 400 });
   }
 
-  if (!["http:", "https:"].includes(parsed.protocol)) {
-    return NextResponse.json({ error: "Protocole non autorisé" }, { status: 400 });
+  const parsed = new URL(url);
+  if (isYouTubeUrl(parsed)) {
+    const youtube = await fetchYouTubeViaOEmbed(url).catch(() => null);
+    if (youtube) return youtube;
   }
 
-  try {
-    // YouTube: prefer oEmbed to avoid HTML scrape rate-limits (429)
-    if (isYouTubeUrl(parsed)) {
-      const yt = await fetchYouTubeViaOEmbed(url);
-      if (yt) return yt;
-      // fall through to HTML cascade if oEmbed fails
-    }
+  const page = await fetchPagePreview(url, parsed.origin).catch(() =>
+    NextResponse.json({ error: "Impossible de charger la page." }, { status: 502 })
+  );
+  if (page.ok) return page;
 
-    const profiles = buildHeaderProfiles(parsed.origin);
-    const pageResult = await fetchWithUaCascade(url, profiles);
-
-    if (!("response" in pageResult)) {
-      return NextResponse.json(
-        { error: `Impossible de charger la page (${pageResult.lastStatus})` },
-        { status: 502 }
-      );
-    }
-
-    const { response: pageRes, headers: successHeaders } = pageResult;
-    const html = await pageRes.text();
-
-    const getMeta = (patterns: RegExp[]) => {
-      for (const re of patterns) {
-        const m = html.match(re);
-        if (m?.[1]) return m[1].trim();
-      }
-      return "";
-    };
-
-    const ogTitle =
-      getMeta([
-        /<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i,
-        /<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:title["']/i,
-        /<meta[^>]+name=["']twitter:title["'][^>]+content=["']([^"']+)["']/i,
-        /<meta[^>]+content=["']([^"']+)["'][^>]+name=["']twitter:title["']/i,
-      ]) || (html.match(/<title[^>]*>([^<]+)<\/title>/i)?.[1]?.trim() ?? "");
-
-    const ogDescription = getMeta([
-      /<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)["']/i,
-      /<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:description["']/i,
-      /<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i,
-      /<meta[^>]+content=["']([^"']+)["'][^>]+name=["']description["']/i,
-      /<meta[^>]+name=["']twitter:description["'][^>]+content=["']([^"']+)["']/i,
-      /<meta[^>]+content=["']([^"']+)["'][^>]+name=["']twitter:description["']/i,
-    ]);
-
-    const ogImageMatch =
-      html.match(
-        /<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i
-      ) ||
-      html.match(
-        /<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i
-      ) ||
-      html.match(
-        /<meta[^>]+name=["']twitter:image["'][^>]+content=["']([^"']+)["']/i
-      ) ||
-      html.match(
-        /<meta[^>]+content=["']([^"']+)["'][^>]+name=["']twitter:image["']/i
-      );
-
-    if (!ogImageMatch?.[1]) {
-      return NextResponse.json(
-        { error: "Aucune image OG trouvée sur cette page" },
-        { status: 404 }
-      );
-    }
-
-    let imageUrl = ogImageMatch[1];
-
-    if (imageUrl.startsWith("//")) {
-      imageUrl = `https:${imageUrl}`;
-    } else if (imageUrl.startsWith("/")) {
-      imageUrl = `${parsed.origin}${imageUrl}`;
-    }
-
-    const imgRes = await fetch(imageUrl, {
-      headers: successHeaders,
-      signal: AbortSignal.timeout(10000),
-    });
-
-    if (!imgRes.ok) {
-      return NextResponse.json(
-        { error: "Impossible de télécharger l'image" },
-        { status: 502 }
-      );
-    }
-
-    const contentType = imgRes.headers.get("content-type") || "image/jpeg";
-    const imageBuffer = await imgRes.arrayBuffer();
-
-    return imageResponse(imageBuffer, contentType, ogTitle, ogDescription);
-  } catch (err) {
-    return NextResponse.json(
-      { error: err instanceof Error ? err.message : "Erreur inconnue" },
-      { status: 500 }
-    );
+  const episode = await findCnewsPreview(parsed).catch(() => null);
+  if (episode) {
+    const result = await imageResponse(episode);
+    if (result) return result;
   }
+  return page;
 }

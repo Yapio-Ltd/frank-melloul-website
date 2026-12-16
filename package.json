@@ -10,6 +10,8 @@
     "migrate:images": "tsx --env-file=.env scripts/migrate-images-to-webp.ts",
     "optimize:images": "tsx scripts/optimize-public-images.ts",
     "test:images": "tsx scripts/test-image-optimize.ts",
+    "test:preview": "tsx scripts/test-link-preview.ts",
+    "test:admin": "node scripts/test-media-admin.mjs",
     "perf:measure": "node scripts/perf-measure.mjs"
   },
   "dependencies": {
@@ -24,6 +26,7 @@
     "@tiptap/starter-kit": "^3.22.3",
     "clsx": "^2.1.1",
     "framer-motion": "^11.11.9",
+    "htmlparser2": "^10.1.0",
     "next": "14.2.15",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",

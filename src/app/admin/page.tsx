@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { supabase, SUPABASE_MEDIA_BUCKET } from "@/lib/supabaseClient";
 import { uploadMedia } from "@/lib/uploadMedia";
+import { isValidExternalUrl, normalizeExternalUrl } from "@/lib/externalUrl";
 import { htmlToPlainText } from "@/lib/utils";
 import dynamic from "next/dynamic";
 
@@ -54,6 +55,98 @@ function sanitizeFilename(name: string) {
     .trim()
     .replace(/\s+/g, "-")
     .replace(/[^a-zA-Z0-9._-]/g, "");
+}
+
+function validateExternalUrl(url: string) {
+  if (!url || isValidExternalUrl(url)) return true;
+  toast.error("Saisissez un lien valide commençant par https:// ou http://.");
+  return false;
+}
+
+function useExternalUrl(kind: "video" | "article", initial?: string | null) {
+  const [externalUrl, setUrl] = useState(() => normalizeExternalUrl(initial ?? ""));
+  const [fetchingOg, setFetchingOg] = useState(false);
+  const pending = useRef<AbortController | null>(null);
+
+  useEffect(() => () => pending.current?.abort(), []);
+
+  const cancelOg = () => {
+    pending.current?.abort();
+    pending.current = null;
+    setFetchingOg(false);
+  };
+
+  const setExternalUrl = (value: string) => {
+    const url = normalizeExternalUrl(value);
+    if (url !== externalUrl) cancelOg();
+    setUrl(url);
+  };
+
+  const fetchPreview = async (enabledLangCount: number) => {
+    const url = normalizeExternalUrl(externalUrl);
+    if (!url) {
+      toast.error("Entrez d'abord un lien externe.");
+      return;
+    }
+    if (!validateExternalUrl(url)) return;
+    pending.current?.abort();
+    pending.current = new AbortController();
+    setFetchingOg(true);
+    const { signal } = pending.current;
+    try {
+      const res = await fetch(
+        `/api/fetch-og-image?url=${encodeURIComponent(url)}`,
+        { signal }
+      );
+      if (!res.ok) {
+        const json = await res.json().catch(() => ({}));
+        throw new Error(json.error ?? `Erreur ${res.status}`);
+      }
+
+      const ogTitle = decodeURIComponent(res.headers.get("X-OG-Title") || "");
+      const ogDesc = kind === "video"
+        ? decodeURIComponent(res.headers.get("X-OG-Description") || "")
+        : "";
+      const blob = await res.blob();
+      if (signal.aborted) return;
+      const translations = enabledLangCount > 1 && (ogTitle || ogDesc)
+        ? await translateOg(ogTitle, ogDesc, signal)
+        : null;
+      if (signal.aborted) return;
+
+      const ext = blob.type === "image/jpeg" ? "jpg" : blob.type.split("/")[1];
+      const file = new File([blob], `og-image.${ext}`, { type: blob.type });
+      return { ogTitle, ogDesc, file, translations };
+    } catch (err) {
+      if (signal.aborted) return;
+      toast.error(err instanceof Error ? err.message : "Impossible de récupérer l’image.", {
+        description: kind === "video"
+          ? "Vous pouvez ajouter une photo manuellement et saisir les titres."
+          : "Saisissez les titres. Vous pouvez ajouter une image manuellement ou continuer sans image.",
+      });
+    } finally {
+      if (!signal.aborted) {
+        pending.current = null;
+        setFetchingOg(false);
+      }
+    }
+  };
+
+  return { externalUrl, setExternalUrl, fetchingOg, fetchPreview, cancelOg };
+}
+
+async function translateOg(title: string, description: string, signal: AbortSignal) {
+  try {
+    const res = await fetch("/api/translate-og", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title, description }),
+      signal,
+    });
+    return res.ok ? await res.json() : null;
+  } catch {
+    return null;
+  }
 }
 
 type LangFlags = { fr: boolean; en: boolean; ar: boolean };
@@ -993,11 +1086,11 @@ function VideoForm({
   });
   const [isPublished, setIsPublished] = useState(initial?.is_published ?? true);
   const [sortOrder, setSortOrder] = useState<number>(initial?.sort_order ?? 0);
-  const [externalUrl, setExternalUrl] = useState(initial?.external_url ?? "");
+  const { externalUrl, setExternalUrl, fetchingOg, fetchPreview, cancelOg } =
+    useExternalUrl("video", initial?.external_url);
   const [videoFile, setVideoFile] = useState<File | null>(null);
   const [thumbFile, setThumbFile] = useState<File | null>(null);
   const [ogPreviewUrl, setOgPreviewUrl] = useState<string | null>(null);
-  const [fetchingOg, setFetchingOg] = useState(false);
   const [translating, setTranslating] = useState(false);
   const [saving, setSaving] = useState(false);
   const [savingStep, setSavingStep] = useState<
@@ -1054,75 +1147,30 @@ function VideoForm({
   };
 
   const fetchOgImage = async () => {
-    if (!externalUrl.trim()) {
-      toast.error("Entrez d'abord un lien externe.");
+    const preview = await fetchPreview(enabledLangCount);
+    if (!preview) return;
+    const { ogTitle, ogDesc, file, translations } = preview;
+    if (ogPreviewUrl) URL.revokeObjectURL(ogPreviewUrl);
+    setThumbFile(file);
+    setOgPreviewUrl(URL.createObjectURL(file));
+
+    if (!ogTitle && !ogDesc) {
+      toast.success("Image récupérée !");
       return;
     }
-    setFetchingOg(true);
-    try {
-      const res = await fetch(
-        `/api/fetch-og-image?url=${encodeURIComponent(externalUrl.trim())}`
-      );
-      if (!res.ok) {
-        const json = await res.json().catch(() => ({}));
-        throw new Error(json.error ?? `Erreur ${res.status}`);
-      }
 
-      const rawTitle = res.headers.get("X-OG-Title");
-      const rawDesc = res.headers.get("X-OG-Description");
-      const ogTitle = rawTitle ? decodeURIComponent(rawTitle) : "";
-      const ogDesc = rawDesc ? decodeURIComponent(rawDesc) : "";
+    if (enabledLangCount <= 1) {
+      applyVideoRawText(ogTitle, ogDesc);
+      toast.success("Image et texte récupérés (sans traduction).");
+      return;
+    }
 
-      const blob = await res.blob();
-      const ext = blob.type.includes("png")
-        ? "png"
-        : blob.type.includes("gif")
-          ? "gif"
-          : blob.type.includes("webp")
-            ? "webp"
-            : "jpg";
-      const file = new File([blob], `og-image.${ext}`, {
-        type: blob.type || "image/jpeg",
-      });
-      if (ogPreviewUrl) URL.revokeObjectURL(ogPreviewUrl);
-      const preview = URL.createObjectURL(blob);
-      setThumbFile(file);
-      setOgPreviewUrl(preview);
-
-      if (!ogTitle && !ogDesc) {
-        toast.success("Image récupérée !");
-        return;
-      }
-
-      if (enabledLangCount <= 1) {
-        applyVideoRawText(ogTitle, ogDesc);
-        toast.success("Image et texte récupérés (sans traduction).");
-        return;
-      }
-
-      try {
-        const transRes = await fetch("/api/translate-og", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ title: ogTitle, description: ogDesc }),
-        });
-        if (transRes.ok) {
-          applyVideoTranslations(await transRes.json());
-          toast.success("Image, titre et description récupérés et traduits !");
-        } else {
-          applyVideoRawText(ogTitle, ogDesc);
-          toast.success("Image récupérée (traduction indisponible).");
-        }
-      } catch {
-        applyVideoRawText(ogTitle, ogDesc);
-        toast.success("Image récupérée (traduction indisponible).");
-      }
-    } catch (err) {
-      toast.error(
-        err instanceof Error ? err.message : "Impossible de récupérer l'image"
-      );
-    } finally {
-      setFetchingOg(false);
+    if (translations) {
+      applyVideoTranslations(translations);
+      toast.success("Image, titre et description récupérés et traduits !");
+    } else {
+      applyVideoRawText(ogTitle, ogDesc);
+      toast.success("Image récupérée (traduction indisponible).");
     }
   };
 
@@ -1170,6 +1218,8 @@ function VideoForm({
   const onSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
 
+    const url = normalizeExternalUrl(externalUrl);
+    if (!validateExternalUrl(url)) return;
     if (enabledLangCount === 0) {
       toast.error("Sélectionnez au moins une langue.");
       return;
@@ -1193,7 +1243,7 @@ function VideoForm({
     }
     if (isCreate && isExternalLink && !thumbFile) {
       toast.error(
-        "Cliquez sur « Récupérer l'image » pour obtenir la miniature du lien."
+        "Récupérez l’image du lien ou ajoutez une photo manuellement."
       );
       return;
     }
@@ -1262,7 +1312,7 @@ function VideoForm({
         description_en: langs.en ? descriptionEn || null : null,
         video_path: nextVideoPath,
         thumbnail_path: nextThumbPath,
-        external_url: externalUrl.trim() || null,
+        external_url: url || null,
         is_published: isPublished,
         sort_order: sortOrder,
       };
@@ -1519,13 +1569,14 @@ function VideoForm({
 
         <div className="space-y-2">
           <label className="block text-xs tracking-wider text-primary-400 uppercase">
-            Photo {isCreate ? (isExternalLink ? "(récupérée via le lien)" : "(requis)") : "(optionnel)"}
+            Photo {isCreate ? (isExternalLink ? "(requise, via le lien ou manuellement)" : "(requise)") : "(optionnelle)"}
           </label>
           <input
             type="file"
             accept="image/*"
             onChange={(e) => {
               const file = e.target.files?.[0] ?? null;
+              cancelOg();
               setThumbFile(file);
               if (file) {
                 if (ogPreviewUrl) URL.revokeObjectURL(ogPreviewUrl);
@@ -1561,7 +1612,7 @@ function VideoForm({
           </button>
           <button
             type="submit"
-            disabled={saving}
+            disabled={saving || fetchingOg}
             className="rounded-lg bg-gold-500 text-navy-950 font-medium px-4 py-2 text-sm hover:bg-gold-400 transition-colors disabled:opacity-60"
           >
             {saving ? "Téléversement…" : isCreate ? "Ajouter" : "Enregistrer"}
@@ -1965,12 +2016,10 @@ function ArticleForm({
   const [sortOrder, setSortOrder] = useState<number>(
     () => initial?.sort_order ?? 0
   );
-  const [externalUrl, setExternalUrl] = useState(
-    () => initial?.external_url ?? ""
-  );
+  const { externalUrl, setExternalUrl, fetchingOg, fetchPreview, cancelOg } =
+    useExternalUrl("article", initial?.external_url);
   const [imageFile, setImageFile] = useState<File | null>(null);
   const [ogPreviewUrl, setOgPreviewUrl] = useState<string | null>(null);
-  const [fetchingOg, setFetchingOg] = useState(false);
   const [translating, setTranslating] = useState(false);
   const [saving, setSaving] = useState(false);
   const [confirmNoImageOpen, setConfirmNoImageOpen] = useState(false);
@@ -2041,73 +2090,30 @@ function ArticleForm({
   };
 
   const fetchOgImage = async () => {
-    if (!externalUrl.trim()) {
-      toast.error("Entrez d'abord un lien externe.");
+    const preview = await fetchPreview(enabledLangCount);
+    if (!preview) return;
+    const { ogTitle, file, translations } = preview;
+    if (ogPreviewUrl) URL.revokeObjectURL(ogPreviewUrl);
+    setImageFile(file);
+    setOgPreviewUrl(URL.createObjectURL(file));
+
+    if (!ogTitle) {
+      toast.success("Image récupérée !");
       return;
     }
-    setFetchingOg(true);
-    try {
-      const res = await fetch(
-        `/api/fetch-og-image?url=${encodeURIComponent(externalUrl.trim())}`
-      );
-      if (!res.ok) {
-        const json = await res.json().catch(() => ({}));
-        throw new Error(json.error ?? `Erreur ${res.status}`);
-      }
 
-      const rawTitle = res.headers.get("X-OG-Title");
-      const ogTitle = rawTitle ? decodeURIComponent(rawTitle) : "";
+    if (enabledLangCount <= 1) {
+      applyArticleRawTitle(ogTitle);
+      toast.success("Image et titre récupérés (sans traduction).");
+      return;
+    }
 
-      const blob = await res.blob();
-      const ext = blob.type.includes("png")
-        ? "png"
-        : blob.type.includes("gif")
-          ? "gif"
-          : blob.type.includes("webp")
-            ? "webp"
-            : "jpg";
-      const file = new File([blob], `og-image.${ext}`, {
-        type: blob.type || "image/jpeg",
-      });
-      if (ogPreviewUrl) URL.revokeObjectURL(ogPreviewUrl);
-      const preview = URL.createObjectURL(blob);
-      setImageFile(file);
-      setOgPreviewUrl(preview);
-
-      if (!ogTitle) {
-        toast.success("Image récupérée !");
-        return;
-      }
-
-      if (enabledLangCount <= 1) {
-        applyArticleRawTitle(ogTitle);
-        toast.success("Image et titre récupérés (sans traduction).");
-        return;
-      }
-
-      try {
-        const transRes = await fetch("/api/translate-og", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ title: ogTitle, description: "" }),
-        });
-        if (transRes.ok) {
-          applyArticleTranslations(await transRes.json());
-          toast.success("Image et titre récupérés et traduits !");
-        } else {
-          applyArticleRawTitle(ogTitle);
-          toast.success("Image récupérée (traduction indisponible).");
-        }
-      } catch {
-        applyArticleRawTitle(ogTitle);
-        toast.success("Image récupérée (traduction indisponible).");
-      }
-    } catch (err) {
-      toast.error(
-        err instanceof Error ? err.message : "Impossible de récupérer l'image"
-      );
-    } finally {
-      setFetchingOg(false);
+    if (translations) {
+      applyArticleTranslations(translations);
+      toast.success("Image et titre récupérés et traduits !");
+    } else {
+      applyArticleRawTitle(ogTitle);
+      toast.success("Image récupérée (traduction indisponible).");
     }
   };
 
@@ -2162,6 +2168,7 @@ function ArticleForm({
   const onSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
 
+    if (!validateExternalUrl(normalizeExternalUrl(externalUrl))) return;
     if (enabledLangCount === 0) {
       toast.error("Sélectionnez au moins une langue.");
       return;
@@ -2217,6 +2224,8 @@ function ArticleForm({
 
   const saveArticle = async (baseSlug: string) => {
     setConfirmNoImageOpen(false);
+    const url = normalizeExternalUrl(externalUrl);
+    if (!validateExternalUrl(url)) return;
     setSaving(true);
     const id = initial?.id ?? crypto.randomUUID();
     let nextImagePath = initial?.image_path ?? "";
@@ -2256,7 +2265,7 @@ function ArticleForm({
         content_en: langs.en ? contentEn || null : null,
         slug: finalSlug,
         image_path: nextImagePath,
-        external_url: externalUrl.trim() || null,
+        external_url: url || null,
         is_published: isPublished,
         sort_order: sortOrder,
       };
@@ -2535,6 +2544,7 @@ function ArticleForm({
             accept="image/*"
             onChange={(e) => {
               const file = e.target.files?.[0] ?? null;
+              cancelOg();
               setImageFile(file);
               if (file) {
                 if (ogPreviewUrl) URL.revokeObjectURL(ogPreviewUrl);
@@ -2556,7 +2566,7 @@ function ArticleForm({
           </button>
           <button
             type="submit"
-            disabled={saving}
+            disabled={saving || fetchingOg}
             className="rounded-lg bg-gold-500 text-navy-950 font-medium px-4 py-2 text-sm hover:bg-gold-400 transition-colors disabled:opacity-60"
           >
             {saving ? "Enregistrement…" : isCreate ? "Ajouter" : "Enregistrer"}
